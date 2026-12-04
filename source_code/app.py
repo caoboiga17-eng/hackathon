@@ -5,7 +5,7 @@ import io
 import re
 import unicodedata
 import pandas as pd
-
+from PIL import Image, ImageOps, ImageFilter
 
 
 
@@ -1860,6 +1860,7 @@ def extract_extra_credit_fields(text):
 
 
 def process_single_file(uploaded_file, group_cfg):
+    from PIL import Image
     file_name = uploaded_file.name
     group_label = group_cfg.get("key_prefix", "ho_so")
     doc = fitz.open(stream=uploaded_file.getvalue(), filetype="pdf")
@@ -1872,13 +1873,14 @@ def process_single_file(uploaded_file, group_cfg):
         text, method = read_pdf_page(page)
 
         # Render ảnh trang để gửi Gemini Vision (ưu tiên cho tối đa 5 trang đầu để giữ tốc độ nhanh)
-        page_img = None
-        if idx < 5:
-            try:
-                pix = page.get_pixmap(matrix=fitz.Matrix(160 / 72, 160 / 72), alpha=False)
-                page_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            except Exception:
-                page_img = None
+     page_img = None
+     if idx < 5:
+         try:
+             from PIL import Image as _PILImage
+             pix = page.get_pixmap(matrix=fitz.Matrix(160 / 72, 160 / 72), alpha=False)
+             page_img = _PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+         except Exception:
+             page_img = None
 
         vision_fields = {}
         if page_img is not None:
