@@ -28,7 +28,6 @@ if os.name == "nt":
 else:
     linux_tesseract = shutil.which("tesseract") or "/usr/bin/tesseract"
     pytesseract.pytesseract.tesseract_cmd = linux_tesseract
-)
 
 st.title("AI CREDIT FILE REVIEWER")
 st.subheader("Trích xuất và kiểm tra chất lượng hồ sơ tín dụng KHCN")
