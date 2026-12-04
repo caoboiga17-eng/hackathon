@@ -8,6 +8,13 @@ import pandas as pd
 
 from PIL import Image, ImageOps, ImageFilter
 
+try:
+    from google import genai
+    from google.genai import types
+except Exception:
+    genai = None
+    types = None
+
 # ==========================================
 # 1. CAU HINH
 # ==========================================
@@ -100,6 +107,77 @@ def clean_ocr_spelling(text):
     # Gom khoang trang thua tren tung dong nhung giu ngat dong
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
     return "\n".join(ln for ln in lines if ln)
+
+
+def _get_gemini_client():
+    if genai is None:
+        return None
+    api_key = None
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            api_key = st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        api_key = None
+    if not api_key:
+        api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return None
+    try:
+        return genai.Client(api_key=str(api_key).strip())
+    except Exception:
+        return None
+
+
+def refine_extraction_with_gemini(doc_label, raw_ocr_text, current_data, expected_keys):
+    client = _get_gemini_client()
+    if client is None or not raw_ocr_text or not raw_ocr_text.strip():
+        return current_data
+
+    import json
+
+    prompt = (
+        "Bạn là chuyên viên thẩm định hồ sơ tín dụng. Hãy đọc văn bản OCR thô (có thể lỗi dấu, lỗi ký tự OCR) "
+        f"của tài liệu [{doc_label}] và đối chiếu dữ liệu trích xuất ban đầu để trả về JSON sạch, chuẩn xác nhất.\n"
+        "Quy tắc:\n"
+        "- Chỉ dùng các key có trong danh sách keys yêu cầu.\n"
+        "- Sửa lỗi OCR rõ ràng (ví dụ: S0N -> Sơn, 054091002627 giữ nguyên 12 số, loại bỏ ký tự rác như =, <a WE 2 >, 'Ong ' dư nếu không thuộc tên).\n"
+        "- Không nhầm số CCCD (12 số) thành Mã số hộ kinh doanh nếu văn bản có mã số riêng, và không lấy tiêu đề biểu mẫu làm Tên hộ kinh doanh.\n"
+        "- Với trường số tiền (Doanh thu, Chi phí, Trả lãi ngân hàng, Lợi nhuận, Giá trị tài sản, Vốn tự có, Số tiền vay): trả về số nguyên (int) tính theo VNĐ nếu rõ ràng, hoặc null nếu không có.\n"
+        "- Trường nào không có trong văn bản thì để null, không bịa.\n\n"
+        f"Keys yêu cầu: {json.dumps(expected_keys, ensure_ascii=False)}\n"
+        f"Dữ liệu ban đầu: {json.dumps(current_data, ensure_ascii=False)}\n"
+        f"Văn bản OCR:\n{raw_ocr_text[:6000]}"
+    )
+
+    try:
+        config = None
+        if types is not None:
+            config = types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
+            )
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=config,
+        )
+        raw_json = (resp.text or "").strip()
+        if raw_json.startswith("```"):
+            raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.IGNORECASE).strip()
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, dict):
+            return current_data
+
+        merged = dict(current_data)
+        for k in expected_keys:
+            if k in parsed and parsed[k] not in (None, "", "Chưa nhận diện được"):
+                val = parsed[k]
+                if isinstance(val, str):
+                    val = re.sub(r"\s+", " ", val).strip(" =|<>")
+                merged[k] = val if val != "" else merged.get(k)
+        return merged
+    except Exception:
+        return current_data
 
 # ==================================
 # NHAN DIEN LOAI TAI LIEU
