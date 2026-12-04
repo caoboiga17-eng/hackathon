@@ -166,6 +166,15 @@ CREDIT_FIELDS = [
 
 
 def _get_gemini_client():
+    try:
+        from google import genai as _genai
+        from google.genai import types as _types
+    except Exception:
+        _genai = globals().get("genai")
+        _types = globals().get("types")
+
+    if _genai is None:
+        return None
     if genai is None:
         return None
 
