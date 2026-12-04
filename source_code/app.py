@@ -1873,14 +1873,14 @@ def process_single_file(uploaded_file, group_cfg):
         text, method = read_pdf_page(page)
 
         # Render ảnh trang để gửi Gemini Vision (ưu tiên cho tối đa 5 trang đầu để giữ tốc độ nhanh)
-     page_img = None
-     if idx < 5:
-         try:
-             from PIL import Image as _PILImage
-             pix = page.get_pixmap(matrix=fitz.Matrix(160 / 72, 160 / 72), alpha=False)
-             page_img = _PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
-         except Exception:
-             page_img = None
+        page_img = None
+        if idx < 5:
+            try:
+                from PIL import Image as _PILImage
+                pix = page.get_pixmap(matrix=fitz.Matrix(160 / 72, 160 / 72), alpha=False)
+                page_img = _PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            except Exception:
+                page_img = None
 
         vision_fields = {}
         if page_img is not None:
