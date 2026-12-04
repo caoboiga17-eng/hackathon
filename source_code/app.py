@@ -214,6 +214,7 @@ def _parse_json_object(raw_text):
 
 
 def extract_with_gemini_vision(pil_image, doc_type_hint=None, ocr_fallback_text=""):
+    import json
     """
     Gửi trực tiếp ảnh trang tài liệu (PIL.Image) lên Gemini để nhận diện loại giấy tờ
     và trích xuất dữ liệu có cấu trúc theo từng nhóm hồ sơ.
@@ -1559,6 +1560,7 @@ def _get_gemini_api_key():
 
 
 def extract_fields_with_llm(ocr_text, field_names, group_title):
+    import json
     """
     Trích xuất danh sách trường dữ liệu từ văn bản OCR bằng Gemini API,
     tự sửa lỗi chính tả tiếng Việt rõ ràng và trả về dict theo đúng field_names.
