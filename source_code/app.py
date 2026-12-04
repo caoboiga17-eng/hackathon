@@ -18,8 +18,16 @@ st.set_page_config(
     layout="wide"
 )
 
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+import os
+import shutil
+
+if os.name == "nt":
+    win_tesseract = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if os.path.exists(win_tesseract):
+        pytesseract.pytesseract.tesseract_cmd = win_tesseract
+else:
+    linux_tesseract = shutil.which("tesseract") or "/usr/bin/tesseract"
+    pytesseract.pytesseract.tesseract_cmd = linux_tesseract
 )
 
 st.title("AI CREDIT FILE REVIEWER")
@@ -1454,6 +1462,7 @@ def process_single_file(uploaded_file, group_cfg):
         for k, v in llm_data.items():
             if v is not None:
                 merged_data[k] = v
+
     field_sources = {}
     for p_rec in page_records:
         p_clean_text = clean_ocr_spelling(p_rec["text"])
@@ -1823,6 +1832,14 @@ if st.session_state.review_result is not None:
     report_lines = [
         "BÁO CÁO RÀ SOÁT HỒ SƠ TÍN DỤNG KHCN (AI CREDIT FILE REVIEWER)",
         f"Số CIF: {cif or 'Chưa nhập'} | Tên khách hàng: {customer_name or 'Chưa nhập'}",
+    if "all_documents_flat" not in locals():
+        all_documents_flat = []
+    if "total_pages" not in locals():
+        total_pages = 0
+    if "extracted_count" not in locals():
+        extracted_count = 0
+    if "total_fields" not in locals():
+        total_fields = 0        
         f"Số tài liệu: {len(all_documents_flat)} | Tổng số trang: {total_pages} | Trường đã nhận diện: {extracted_count}/{total_fields}",
         "-" * 60,
         "I. ĐIỂM BẤT THƯỜNG CẦN XEM XÉT:",
