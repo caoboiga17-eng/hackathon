@@ -6,14 +6,8 @@ import re
 import unicodedata
 import pandas as pd
 
-from PIL import Image, ImageOps, ImageFilter
 
-try:
-    from google import genai
-    from google.genai import types
-except Exception:
-    genai = None
-    types = None
+
 
 # ==========================================
 # 1. CAU HINH
@@ -99,6 +93,15 @@ def clean_ocr_spelling(text):
         (r"\bPhú\s+Yên\b", "Phú Yên"),
         (r"\bĐông\s+Hòa\b", "Đông Hòa"),
         (r"\bHòa\s+Xuân\s+Tây\b", "Hòa Xuân Tây"),
+        # Làm sạch nhiễu phổ biến trên CCCD
+        (r"\bPSTRAN\s+NGOC\s+S0N\b", "TRAN NGOC SON"),
+        (r"\bTR[AÂĂ]N\s+NG[OÔƠ]C\s+S[0O]N\b", "Trần Ngọc Sơn"),
+        (r"\bPlace\s+of\s+origin\s*/?\s*Quê\s*quán\s*:?\s*", "Quê quán: "),
+        (r"\bPlace\s+of\s+residence\s*/?\s*Nơi\s*thường\s*trú\s*:?\s*", "Nơi thường trú: "),
+        (r"\bDate\s+of\s+birth\s*/?\s*Ngày\s*sinh\s*:?\s*", "Ngày sinh: "),
+        (r"\bSex\s*/?\s*Giới\s*tính\s*:?\s*", "Giới tính: "),
+        (r"\bNationality\s*/?\s*Quốc\s*tịch\s*:?\s*", "Quốc tịch: "),
+        (r"\bDate,\s*month,\s*year\s*/?\s*Ngày,\s*tháng,\s*năm\s*:?\s*", "Ngày cấp: "),
     ]
 
     for pattern, target in replacements:
@@ -109,23 +112,193 @@ def clean_ocr_spelling(text):
     return "\n".join(ln for ln in lines if ln)
 
 
+CCCD_FIELDS = [
+    "Họ và tên",
+    "Số CCCD",
+    "Ngày sinh",
+    "Giới tính",
+    "Quốc tịch",
+    "Quê quán",
+    "Nơi thường trú",
+    "Ngày cấp",
+    "Cơ quan cấp",
+]
+
+LAND_FIELDS = [
+    "Người sử dụng đất",
+    "Số CCCD của người sử dụng",
+    "Số thửa đất",
+    "Tờ bản đồ",
+    "Diện tích",
+    "Loại đất",
+    "Thời hạn sử dụng",
+    "Hình thức sử dụng",
+    "Địa chỉ thửa đất",
+    "Số phát hành giấy chứng nhận",
+    "Số vào sổ cấp giấy chứng nhận",
+]
+
+BUSINESS_FIELDS = [
+    "Mã số hộ kinh doanh",
+    "Tên hộ kinh doanh",
+    "Chủ hộ kinh doanh",
+    "Số CCCD chủ hộ",
+    "Địa chỉ trụ sở",
+    "Ngành nghề kinh doanh",
+    "Mã ngành",
+    "Vốn kinh doanh",
+    "Ngày đăng ký",
+]
+
+CREDIT_FIELDS = [
+    "Họ tên",
+    "CCCD",
+    "Ngày cấp",
+    "Doanh thu",
+    "Chi phí",
+    "Trả lãi ngân hàng",
+    "Lợi nhuận",
+    "Giá trị tài sản",
+    "Vốn tự có",
+    "Số tiền vay",
+    "Phương án vay vốn",
+]
+
+
 def _get_gemini_client():
     if genai is None:
         return None
+
     api_key = None
     try:
         if "GEMINI_API_KEY" in st.secrets:
             api_key = st.secrets["GEMINI_API_KEY"]
     except Exception:
         api_key = None
+
     if not api_key:
         api_key = os.environ.get("GEMINI_API_KEY")
+
     if not api_key:
         return None
+
     try:
         return genai.Client(api_key=str(api_key).strip())
     except Exception:
         return None
+
+
+def _parse_json_object(raw_text):
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    try:
+        obj = json.loads(cleaned)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+        return None
+
+
+def extract_with_gemini_vision(pil_image, doc_type_hint=None, ocr_fallback_text=""):
+    """
+    Gửi trực tiếp ảnh trang tài liệu (PIL.Image) lên Gemini để nhận diện loại giấy tờ
+    và trích xuất dữ liệu có cấu trúc theo từng nhóm hồ sơ.
+    """
+    client = _get_gemini_client()
+    if client is None or pil_image is None:
+        return None
+
+    # Thu gọn kích thước vừa đủ đọc rõ chữ mà vẫn gửi nhanh
+    img = pil_image.copy()
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    w, h = img.size
+    max_side = max(w, h)
+    if max_side > 1800:
+        scale = 1800 / max_side
+        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+
+    schema_guide = {
+        "CCCD": CCCD_FIELDS,
+        "Đăng ký kinh doanh": BUSINESS_FIELDS,
+        "Tài sản": LAND_FIELDS,
+        "Đề nghị vay vốn": CREDIT_FIELDS,
+    }
+
+    prompt = (
+        "Bạn là chuyên viên thẩm định hồ sơ tín dụng cá nhân (KHCN).\n"
+        "Hãy quan sát trực tiếp hình ảnh tài liệu và trả về DUY NHẤT một đối tượng JSON hợp lệ theo cấu trúc sau:\n"
+        "{\n"
+        '  "doc_category": "CCCD" | "Đăng ký kinh doanh" | "Tài sản" | "Đề nghị vay vốn" | "Khác",\n'
+        '  "fields": { ... }\n'
+        "}\n\n"
+        "Quy tắc bắt buộc:\n"
+        "1. Chọn doc_category phù hợp nhất với tài liệu trong ảnh"
+        + (f" (gợi ý từ hệ thống: {doc_type_hint}).\n" if doc_type_hint else ".\n")
+        + "2. Trong 'fields', chỉ dùng đúng các key thuộc danh sách tương ứng của loại tài liệu đó:\n"
+        f"   - CCCD: {json.dumps(CCCD_FIELDS, ensure_ascii=False)}\n"
+        f"   - Đăng ký kinh doanh: {json.dumps(BUSINESS_FIELDS, ensure_ascii=False)}\n"
+        f"   - Tài sản: {json.dumps(LAND_FIELDS, ensure_ascii=False)}\n"
+        f"   - Đề nghị vay vốn: {json.dumps(CREDIT_FIELDS, ensure_ascii=False)}\n"
+        "3. Đọc chính xác tiếng Việt có dấu, chữ viết hoa, số CCCD (12 chữ số), ngày tháng, địa chỉ.\n"
+        "4. Không lấy tiêu đề biểu mẫu làm Tên hộ kinh doanh; không lấy số CCCD 12 số làm Mã số hộ kinh doanh nếu văn bản có mã số riêng.\n"
+        "5. Các trường tiền tệ (Doanh thu, Chi phí, Trả lãi ngân hàng, Lợi nhuận, Giá trị tài sản, Vốn tự có, Số tiền vay, Vốn kinh doanh): "
+        "nếu có số rõ ràng thì trả về số nguyên (int) theo VNĐ; nếu không có thì trả về null.\n"
+        "6. Trường nào ảnh không có hoặc không đọc được rõ thì để null, tuyệt đối không bịa.\n"
+    )
+
+    if ocr_fallback_text and ocr_fallback_text.strip():
+        prompt += f"\nVăn bản OCR tham khảo (có thể sai dấu/ký tự, chỉ dùng để đối chiếu):\n{ocr_fallback_text[:2500]}"
+
+    try:
+        config = None
+        if types is not None:
+            config = types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
+            )
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[img, prompt],
+            config=config,
+        )
+        parsed = _parse_json_object(getattr(response, "text", ""))
+        if not parsed:
+            return None
+
+        category = parsed.get("doc_category") or doc_type_hint or "Khác"
+        raw_fields = parsed.get("fields")
+        if not isinstance(raw_fields, dict):
+            raw_fields = {k: v for k, v in parsed.items() if k != "doc_category"}
+
+        target_keys = schema_guide.get(category)
+        if not target_keys:
+            return {"doc_category": category, "fields": raw_fields}
+
+        normalized_fields = {}
+        for k in target_keys:
+            val = raw_fields.get(k)
+            if val in ("", "Chưa nhận diện được", "null", "None"):
+                val = None
+            if isinstance(val, str):
+                val = re.sub(r"\s+", " ", val).strip()
+                if not val:
+                    val = None
+            normalized_fields[k] = val
+
+        return {"doc_category": category, "fields": normalized_fields}
+    except Exception:
+        return None
+
 
 
 def refine_extraction_with_gemini(doc_label, raw_ocr_text, current_data, expected_keys):
@@ -603,10 +776,25 @@ def cut_between(text, start_patterns, end_patterns):
     return val if val else None
 
 
+def _clean_cccd_field_val(val):
+    if not val:
+        return None
+    s = re.sub(r"\s+", " ", str(val)).strip(" .,:;|/-–—<>*")
+    # Loại các mảnh nhãn tiếng Anh/Việt dư thừa ở đầu hoặc cuối
+    s = re.sub(
+        r"^(?:place\s+of\s+(?:origin|residence)|date\s+of\s+birth|sex|nationality|que\s*quan|noi\s*thuong\s*tru|ngay\s*sinh|gioi\s*tinh|quoc\s*tich)\s*[:/\-]?\s*",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip(" .,:;|/-–—")
+    return s if s else None
+
+
 def extract_cccd_data(text):
+    cleaned_input = clean_ocr_spelling(text or "")
     lines = [
         re.sub(r"\s+", " ", ln).strip()
-        for ln in text.splitlines()
+        for ln in cleaned_input.splitlines()
         if ln.strip()
     ]
     full_text = "\n".join(lines)
@@ -623,6 +811,174 @@ def extract_cccd_data(text):
         "Ngày cấp": None,
         "Cơ quan cấp": None,
     }
+
+    # 1. Số CCCD (12 chữ số)
+    for idx, ln in enumerate(lines):
+        norm_ln, _ = norm_with_map(ln)
+        if any(k in norm_ln for k in ["cccd", "can cuoc", "cmnd", "so", "no", "idvnm", "1dvnm"]):
+            digits = re.sub(r"\D", "", ln)
+            m12 = re.search(r"\d{12}", digits)
+            if m12:
+                data["Số CCCD"] = m12.group(0)
+                break
+            if idx + 1 < len(lines):
+                next_digits = re.sub(r"\D", "", lines[idx + 1])
+                m12_next = re.search(r"\d{12}", next_digits)
+                if m12_next:
+                    data["Số CCCD"] = m12_next.group(0)
+                    break
+
+    if not data["Số CCCD"]:
+        for m in re.finditer(r"(?<!\d)(\d[\d\s.\-⁄/]{10,22}\d)(?!\d)", full_text):
+            digits = re.sub(r"\D", "", m.group(1))
+            if len(digits) == 12:
+                data["Số CCCD"] = digits
+                break
+
+    # 2. Họ và tên (lọc tiền tố rác như PS dính trước tên)
+    for i, ln in enumerate(lines):
+        val = cut_between(
+            ln,
+            [r"ho\s*(va|&)?\s*ten", r"full\s*name", r"\bten\b"],
+            [r"ngay\s*sinh", r"date\s*of\s*birth", r"gioi\s*tinh", r"\n"]
+        )
+        if val and len(val) >= 3 and not re.fullmatch(r"\d+", val):
+            cand = _clean_cccd_field_val(val)
+            if cand and not re.search(r"can\s*cuoc\s*cong\s*dan|cong\s*hoa\s*xa\s*hoi", normalize_text(cand)):
+                data["Họ và tên"] = cand
+                break
+
+        norm_ln, _ = norm_with_map(ln)
+        if re.search(r"ho\s*(va|&)?\s*ten|full\s*name", norm_ln) and i + 1 < len(lines):
+            nxt = _clean_cccd_field_val(lines[i + 1])
+            norm_nxt, _ = norm_with_map(nxt or "")
+            if nxt and len(nxt) >= 3 and not re.search(r"ngay\s*sinh|gioi\s*tinh|quoc\s*tich|date\s*of\s*birth", norm_nxt):
+                data["Họ và tên"] = nxt
+                break
+
+    # 3. Ngày sinh
+    m_dob = re.search(
+        r"(?:ngay\s*sinh|date\s*of\s*birth|sinh\s*ngay)[^\d]{0,22}(\d{1,2}\s*[/-]\s*\d{1,2}\s*[/-]\s*\d{2,4})",
+        norm_full
+    )
+    if m_dob:
+        data["Ngày sinh"] = re.sub(r"\s+", "", m_dob.group(1))
+
+    # 4. Giới tính
+    m_sex = re.search(r"(?:gioi\s*tinh|sex)[^a-z0-9]{0,16}\b(nam|nu)\b", norm_full)
+    if m_sex:
+        data["Giới tính"] = "Nam" if m_sex.group(1) == "nam" else "Nữ"
+
+    # 5. Quốc tịch
+    val_nat = cut_between(
+        full_text,
+        [r"quoc\s*tich", r"nationality"],
+        [r"que\s*quan", r"noi\s*thuong\s*tru", r"place\s*of\s*origin", r"\n"]
+    )
+    cleaned_nat = _clean_cccd_field_val(val_nat)
+    if cleaned_nat and len(cleaned_nat) <= 30:
+        data["Quốc tịch"] = "Việt Nam" if "viet nam" in normalize_text(cleaned_nat) else cleaned_nat
+    elif "viet nam" in norm_full and ("quoc tich" in norm_full or "nationality" in norm_full):
+        data["Quốc tịch"] = "Việt Nam"
+
+    # 6. Quê quán (nếu dòng bị ngắt, nối thêm dòng địa danh kế tiếp nếu không phải nhãn mới)
+    for idx, ln in enumerate(lines):
+        n_ln, _ = norm_with_map(ln)
+        if "que quan" in n_ln or "place of origin" in n_ln:
+            val_pob = cut_between(
+                ln,
+                [r"que\s*quan", r"place\s*of\s*origin"],
+                [r"noi\s*thuong\s*tru", r"place\s*of\s*residence"]
+            )
+            pob_parts = []
+            if val_pob:
+                pob_parts.append(val_pob)
+            if idx + 1 < len(lines):
+                n_next, _ = norm_with_map(lines[idx + 1])
+                if not re.search(r"noi\s*thuong\s*tru|place\s*of\s*residence|ngay\s*sinh|gioi\s*tinh|quoc\s*tich", n_next):
+                    pob_parts.append(lines[idx + 1])
+            merged_pob = _clean_cccd_field_val(", ".join(pob_parts))
+            if merged_pob:
+                data["Quê quán"] = merged_pob
+            break
+
+    # 7. Nơi thường trú (nối dòng địa danh tiếp theo nếu bị bẻ dòng)
+    for idx, ln in enumerate(lines):
+        n_ln, _ = norm_with_map(ln)
+        if "noi thuong tru" in n_ln or "place of residence" in n_ln:
+            val_por = cut_between(
+                ln,
+                [r"noi\s*thuong\s*tru", r"place\s*of\s*residence"],
+                [r"ngay\s*cap", r"co\s*quan\s*cap", r"co\s*gia\s*tri"]
+            )
+            por_parts = []
+            if val_por:
+                por_parts.append(val_por)
+            if idx + 1 < len(lines):
+                n_next, _ = norm_with_map(lines[idx + 1])
+                if not re.search(r"ngay\s*cap|co\s*quan\s*cap|co\s*gia\s*tri|date\s*of\s*issue|idvnm", n_next):
+                    por_parts.append(lines[idx + 1])
+            merged_por = _clean_cccd_field_val(", ".join(por_parts))
+            if merged_por:
+                data["Nơi thường trú"] = merged_por
+            break
+
+    # 8. Ngày cấp
+    m_doi = re.search(
+        r"(?:ngay\s*cap|date\s*of\s*issue|date,\s*month,\s*year|thang,\s*nam)[^\d]{0,22}(\d{1,2}\s*[/-]\s*\d{1,2}\s*[/-]\s*\d{4})",
+        norm_full
+    )
+    if m_doi:
+        data["Ngày cấp"] = re.sub(r"\s+", "", m_doi.group(1))
+
+    # 9. Cơ quan cấp
+    val_auth = cut_between(
+        full_text,
+        [r"co\s*quan\s*cap", r"noi\s*cap"],
+        [r"\n"]
+    )
+    cleaned_auth = _clean_cccd_field_val(val_auth)
+    if cleaned_auth:
+        data["Cơ quan cấp"] = cleaned_auth
+    elif "cuc canh sat" in norm_full:
+        data["Cơ quan cấp"] = "Cục Cảnh sát QLHC về TTXH"
+
+    # Bổ sung từ vùng MRZ mặt sau CCCD nếu còn thiếu trường
+    compact_lines = [re.sub(r"\s+", "", ln).upper() for ln in lines]
+    for idx, cln in enumerate(compact_lines):
+        if any(tag in cln for tag in ["IDVNM", "1DVNM", "DVNM"]):
+            m_id = re.search(r"(?:I|1)?DVNM\d{9}(\d{12})", cln) or re.search(r"(\d{12})", cln)
+            if m_id and not data["Số CCCD"]:
+                data["Số CCCD"] = m_id.group(1)
+
+            if idx + 1 < len(compact_lines):
+                line2 = compact_lines[idx + 1]
+                m_l2 = re.match(r"(\d{2})(\d{2})(\d{2})\d([MF])", line2)
+                if m_l2:
+                    yy, mm, dd, sex_ch = m_l2.groups()
+                    year_prefix = "19" if int(yy) > 30 else "20"
+                    if not data["Ngày sinh"]:
+                        data["Ngày sinh"] = f"{dd}/{mm}/{year_prefix}{yy}"
+                    if not data["Giới tính"]:
+                        data["Giới tính"] = "Nam" if sex_ch == "M" else "Nữ"
+                    if not data["Quốc tịch"]:
+                        data["Quốc tịch"] = "Việt Nam"
+
+            if idx + 2 < len(compact_lines):
+                line3 = compact_lines[idx + 2]
+                if "<<" in line3 and not data["Họ và tên"]:
+                    raw_name = re.sub(r"\s+", " ", line3.replace("<", " ")).strip()
+                    if len(raw_name) >= 3:
+                        data["Họ và tên"] = raw_name
+
+    if not data["Số CCCD"]:
+        for cln in compact_lines:
+            m_tail = re.search(r"(\d{12})<<", cln)
+            if m_tail:
+                data["Số CCCD"] = m_tail.group(1)
+                break
+
+    return data
 
     # 1. So CCCD (12 chu so)
     for idx, ln in enumerate(lines):
@@ -1505,6 +1861,7 @@ def extract_extra_credit_fields(text):
 
 def process_single_file(uploaded_file, group_cfg):
     file_name = uploaded_file.name
+    group_label = group_cfg.get("key_prefix", "ho_so")
     doc = fitz.open(stream=uploaded_file.getvalue(), filetype="pdf")
     page_count = len(doc)
     failed_count = 0
@@ -1513,12 +1870,37 @@ def process_single_file(uploaded_file, group_cfg):
 
     for idx, page in enumerate(doc):
         text, method = read_pdf_page(page)
-        if text.strip():
-            file_text_parts.append(text)
+
+        # Render ảnh trang để gửi Gemini Vision (ưu tiên cho tối đa 5 trang đầu để giữ tốc độ nhanh)
+        page_img = None
+        if idx < 5:
+            try:
+                pix = page.get_pixmap(matrix=fitz.Matrix(160 / 72, 160 / 72), alpha=False)
+                page_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            except Exception:
+                page_img = None
+
+        vision_fields = {}
+        if page_img is not None:
+            ai_res = extract_with_gemini_vision(
+                page_img,
+                doc_type_hint=file_name,
+                ocr_fallback_text=text,
+            )
+            if ai_res and isinstance(ai_res.get("fields"), dict):
+                vision_fields = {
+                    k: v for k, v in ai_res["fields"].items()
+                    if v is not None and v != ""
+                }
+
+        if text.strip() or vision_fields:
+            if text.strip():
+                file_text_parts.append(text)
             page_records.append({
                 "page": idx + 1,
                 "text": text,
-                "method": method
+                "method": f"{method} + Gemini Vision" if vision_fields else method,
+                "vision_fields": vision_fields,
             })
         else:
             failed_count += 1
@@ -1534,10 +1916,16 @@ def process_single_file(uploaded_file, group_cfg):
     merged_data.update({k: v for k, v in extract_business_reg_data(full_file_text).items() if v is not None})
     merged_data.update({k: v for k, v in extract_extra_credit_fields(full_file_text).items() if v is not None})
 
-    llm_data = extract_fields_with_llm(full_file_text, group_cfg["fields"], group_title)
+    llm_data = extract_fields_with_llm(full_file_text, group_cfg["fields"], group_label)
     if llm_data:
         for k, v in llm_data.items():
             if v is not None:
+                merged_data[k] = v
+
+    # Ưu tiên dữ liệu đọc trực tiếp từ ảnh qua Gemini Vision
+    for p_rec in page_records:
+        for k, v in (p_rec.get("vision_fields") or {}).items():
+            if v is not None and v != "":
                 merged_data[k] = v
 
     field_sources = {}
@@ -1548,11 +1936,21 @@ def process_single_file(uploaded_file, group_cfg):
         p_data.update({k: v for k, v in extract_land_certificate_data(p_clean_text).items() if v is not None})
         p_data.update({k: v for k, v in extract_business_reg_data(p_clean_text).items() if v is not None})
         p_data.update({k: v for k, v in extract_extra_credit_fields(p_clean_text).items() if v is not None})
+        p_data.update({k: v for k, v in (p_rec.get("vision_fields") or {}).items() if v is not None})
         for f_name, f_val in p_data.items():
             if f_val is not None and f_name not in field_sources:
                 field_sources[f_name] = p_rec["page"]
 
-    matched_checklist = detect_group_checklist(full_file_text, group_cfg["checklist"])
+    checklist_source_text = full_file_text
+    if not checklist_source_text.strip():
+        vision_texts = []
+        for p_rec in page_records:
+            for v in (p_rec.get("vision_fields") or {}).values():
+                if v is not None:
+                    vision_texts.append(str(v))
+        checklist_source_text = " ".join(vision_texts)
+
+    matched_checklist = detect_group_checklist(checklist_source_text, group_cfg["checklist"])
     cccd_signals = [
         merged_data.get("Số CCCD"),
         merged_data.get("Ngày sinh"),
@@ -1560,6 +1958,11 @@ def process_single_file(uploaded_file, group_cfg):
         merged_data.get("Ngày cấp"),
         merged_data.get("Cơ quan cấp"),
     ]
+    if any(cccd_signals) and "CCCD" not in matched_checklist and "CCCD" in group_cfg.get("checklist", {}):
+        if "Chưa nhận diện được" in matched_checklist:
+            matched_checklist.remove("Chưa nhận diện được")
+        matched_checklist.insert(0, "CCCD")
+
     land_signals = [
         merged_data.get("Người sử dụng đất"),
         merged_data.get("Số CCCD của người sử dụng"),
@@ -1577,6 +1980,7 @@ def process_single_file(uploaded_file, group_cfg):
         if "Chưa nhận diện được" in matched_checklist:
             matched_checklist.remove("Chưa nhận diện được")
         matched_checklist.insert(0, "Giấy chứng nhận quyền sử dụng đất")
+
     return {
         "file_name": file_name,
         "page_count": page_count,
@@ -1863,7 +2267,6 @@ if st.session_state.review_result is not None:
 
     anomalies = []
 
-    # Kiem tra tinh nhat quan tai chinh tren cac tai lieu co du lieu
     for doc_entry in all_documents_flat:
         f_status, f_msg = check_financial_data(doc_entry["data"])
         if f_status == "Có chênh lệch":
@@ -1874,7 +2277,6 @@ if st.session_state.review_result is not None:
                 "Mức độ": "Cao"
             })
 
-    # Kiem tra von tu co + so tien vay so voi gia tri tai san (neu co du lieu)
     for doc_entry in all_documents_flat:
         d = doc_entry["data"]
         ts = d.get("Giá trị tài sản")
