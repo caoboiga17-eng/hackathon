@@ -1828,9 +1828,6 @@ if st.session_state.review_result is not None:
     st.markdown("---")
     st.header("7. Xuất báo cáo rà soát và rà soát lại")
 
-    report_lines = [
-        "BÁO CÁO RÀ SOÁT HỒ SƠ TÍN DỤNG KHCN (AI CREDIT FILE REVIEWER)",
-        f"Số CIF: {cif or 'Chưa nhập'} | Tên khách hàng: {customer_name or 'Chưa nhập'}",
     if "all_documents_flat" not in locals():
         all_documents_flat = []
     if "total_pages" not in locals():
@@ -1838,7 +1835,11 @@ if st.session_state.review_result is not None:
     if "extracted_count" not in locals():
         extracted_count = 0
     if "total_fields" not in locals():
-        total_fields = 0        
+        total_fields = 0
+
+    report_lines = [
+        "BÁO CÁO RÀ SOÁT HỒ SƠ TÍN DỤNG KHCN (AI CREDIT FILE REVIEWER)",
+        f"Số CIF: {cif or 'Chưa nhập'} | Tên khách hàng: {customer_name or 'Chưa nhập'}",
         f"Số tài liệu: {len(all_documents_flat)} | Tổng số trang: {total_pages} | Trường đã nhận diện: {extracted_count}/{total_fields}",
         "-" * 60,
         "I. ĐIỂM BẤT THƯỜNG CẦN XEM XÉT:",
